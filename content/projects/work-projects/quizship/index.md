@@ -31,9 +31,9 @@ The two services share the secret that signs login tokens (JWTs), so the Go serv
 - Gzipping the copy of each live game kept in Redis, and writing it at most every 2 seconds, cut the bytes sent to Redis by 93% in a replayed class. Priced at AWS on-demand rates from the load test's usage, that lowers the estimated cost of 30,000 players from $4.66 to $2.03 an hour.
 - Tiered Stripe subscriptions with a metered AI quota. I rebuilt billing to handle late and out-of-order Stripe events, simultaneous requests, refunds, and disputes, and none of the original billing races has recurred in production.
 - Quiz generation with Claude from a prompt or a PDF.
-- LMS integration through LTI 1.3, the standard LMSs use to open external tools. An LMS administrator can register QuizShip from one link (Dynamic Registration), teachers add it to a course from the LMS's content picker, and each student's score goes to the activity's gradebook column when the game ends.
+- LMS integration through LTI 1.3, the standard LMSs use to open external tools. An LMS administrator can register QuizShip from one link (Dynamic Registration), teachers add it to a course from the LMS's content picker, and each student's score goes to the activity's gradebook column when the game ends. From the gradebook, a teacher can open a student's QuizShip marks for that activity.
 - Six game formats, each a separate module on the Go server and the frontend.
-- About 2,400 Python tests and a Go suite run under the race detector must pass before CI builds each image.
+- About 2,500 Python tests and a Go suite run under the race detector must pass before CI builds each image.
 :::
 
 ---
@@ -57,7 +57,7 @@ The Python service (Flask) handles auth, billing, content, AI generation, LTI, a
 - **Live games.** Each game runs as an actor, a single goroutine that owns the game's state and handles player events one at a time from its mailbox, so game code needs no locks. WebSocket heartbeats every 10 seconds drop dead connections, so abandoned games get cleaned up.
 - **Game state.** After each burst of player events the game encodes its state, and a panic (Go's unhandled runtime error) rolls the game back to it while the pod keeps running. That state goes to Redis as the game's snapshot, so another pod can take the game over. Snapshots were 62% of the estimated AWS cost at 30,000 players, so they are gzipped and written at most every 2 seconds. A pod that crashes instead of shutting down cleanly can lose up to 2 seconds of play.
 - **Results.** Each finished game's result goes into an outbox in Redis, a queue that holds it until the Python service accepts it. Retries back off exponentially, a time-limited claim (lease) stops two pods from posting the same result, and entries that run out of retries move to a dead-letter set. An outage of the Python service delays results and loses none.
-- **Grades.** A student who opens a graded activity from their LMS gets a seat, an id for them on that activity, inside the signed pass that lets them into the game, so the Go service never sees their LMS user id. When the game ends, the Python service turns each seat's points into a mark out of 10, where speed doesn't count, and drops any seat from an LMS the host's account doesn't own, so one account's game can't write grades into another's course. A Celery worker posts each mark to the activity's gradebook column through Assignment and Grade Services (AGS), LTI's grade API. Workers claim marks with a 15-minute lease, so two can't send the same mark, and each LMS's access token is cached and requested again once if the LMS stops accepting it. A mark the LMS might accept later (after a server error, a rate limit, or no answer) is tried 6 times over about 9 hours, and any other refusal fails at once with the LMS's reason, which the teacher sees with the game's results. If a later game grades the same student before an earlier mark is sent, the earlier one is dropped, so a late send can't put an older score over a newer one.
+- **Grades.** A student who opens a graded activity from their LMS gets a seat, an id for them on that activity, inside the signed pass that lets them into the game, so the Go service never sees their LMS user id. When the game ends, the Python service turns each seat's points into a mark out of 10, where speed doesn't count, and drops any seat from an LMS the host's account doesn't own, so one account's game can't write grades into another's course. A Celery worker posts each mark to the activity's gradebook column through Assignment and Grade Services (AGS), LTI's grade API. Workers claim marks with a 15-minute lease, so two can't send the same mark. A mark the LMS might accept later (after a server error, a rate limit, or no answer) is tried 6 times over about 9 hours, and any other refusal fails at once with the LMS's reason, which the teacher sees with the game's results. If a later game grades the same student before an earlier mark is sent, the earlier one is dropped, so a late send can't put an older score over a newer one.
 - **Billing and margins.** Every payment, refund, and dispute goes into a ledger that feeds MRR (monthly recurring revenue), ARPU (average revenue per user), the paid churn rate, and MRR movements split into new, expansion, contraction, and churn. Each AI generation records its tokens and cost, and the admin view shows AI spend per account next to the plan's price, which gives each tier's margin. Plans are cached, and during a Stripe outage feature checks use a cached plan up to 7 days old.
 - **Sessions and security.** Signing in gives the page a 15-minute access token and sets a 30-day refresh token in an httpOnly cookie, which the page's scripts can't read. Each refresh replaces the refresh token, and if a replaced one is used again, the session ends, because someone else holds a copy. A password change or reset, a ban, and a deletion end every session of the account, including a sign-in made while the change was being saved. Emailed links are stored only as hashes, and the signup form doesn't reveal which emails have an account. Auth, billing, and AI routes are rate limited, and wrong passwords are also limited per account. LTI 1.3 launches verify the LMS's signed ID token against its published signing keys (JWKS), fetched only from public HTTPS hosts to block server-side request forgery (SSRF). The tokens a launch hands out go in the URL fragment, which browsers don't send to the server, so they never reach server logs.
 - **Delivery.** Helm packages both services and the Celery workers, ArgoCD keeps the cluster in sync with Git (GitOps), and CI builds each image only after its tests pass. Prometheus and Grafana alert on latency, error rate, uptime, and stuck background jobs.
@@ -125,17 +125,31 @@ A draft that still fails after two repair rounds returns an error and costs the 
 
 ---
 
-### Challenge 5: One LTI Integration for Every LMS
+### Challenge 5: Generating Quizzes From Material Nobody Checked
+
+**Problem:** Teachers generate quizzes from PDFs they find online, and nothing vets those files. A worksheet with hidden text could write instructions of its own and change the answer key, or put its own words in front of a class. A PDF of a few kilobytes could keep the PDF parser busy for hours and hold a server worker with it. A failed generation costs the host no quota but still costs QuizShip what Claude charged, up to about $3.50 for a long quiz, and nothing stopped a request written to fail from being sent again and again.
+
+**Solution:**
+- The PDF is read in a separate Python process with 20 seconds of CPU, 1 GiB of memory, 30 seconds on the clock, and an empty environment.
+- The teacher's prompt goes in its own block, outside the material, and the system prompt tells Claude that only the teacher's words are instructions. Text in the material that reads like an instruction stays material, never followed and never copied into the quiz.
+- Every generated field is cleaned of invisible characters and direction overrides before the teacher sees it, and a link or email address the teacher didn't ask for sends the question back to Claude for repair.
+- Each failed generation adds what Claude charged for it to the account's daily tally, and past $5 the account can't generate until a day after its first failure. A request refused before Claude starts costs nothing, so an outage doesn't count against anyone.
+- A watchdog closes the connection at the 90-second deadline, even while the model is still thinking and sending nothing, and billing stops with it.
+
+:::success[Result]
+A PDF that held the parser for hours is now refused within 30 seconds. Failed generations an account can force cost at most about $5 a day, where before each could cost up to $3.50 with no limit on how many.
+:::
+
+---
+
+### Challenge 6: One LTI Integration for Every LMS
 
 **Problem:** LTI 1.3 and its registration and grade services leave room for each LMS to differ, and they do. The registration request Canvas needs is one Brightspace refuses.
 
 **Solution:** I handled each difference in the code, so no setting asks an administrator which LMS they run.
 - Canvas shows a tool only in the places (placements) its registration lists, and sends no student names unless asked. Brightspace refuses a registration that lists placements, so only an LMS that identifies itself as Canvas gets them.
 - Brightspace wants a different audience in grade token requests than its token URL. QuizShip reads it from the settings Brightspace publishes at registration and uses it for every grade.
-- Moodle's gradebook column URLs carry a query string, so the scores endpoint goes on the path before it. Moodle also requires the tool's domain to match its launch URL's host, and registering QuizShip again on a Moodle site that has it updates the existing registration instead of failing as a duplicate.
-- Blackboard signs launches with RS512 keys as well as RS256 ones.
-- Sakai sends the teaching assistant role in its own spelling, without the Instructor role it belongs to.
-- A platform that leaves the client id out of its login request can use a login URL that names the registration instead.
+- Moodle's gradebook offers every LTI grade a review launch, whether or not the tool declared it, and sends the student's id in it as a number where its other messages send text. It also takes the student from a URL anyone can edit, so QuizShip compares the ids as text and lets students review only their own marks. Sakai offers the review only on gradebook columns that declare it, so QuizShip's columns declare it.
 
 :::success[Result]
 Each difference has its own test, so a change made for one LMS fails the suite if it breaks another.
